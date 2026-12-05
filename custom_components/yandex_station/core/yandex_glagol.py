@@ -11,6 +11,9 @@ from aiohttp import ClientConnectorError, ClientWebSocketResponse, ServerTimeout
 from zeroconf import ServiceBrowser, ServiceStateChange, Zeroconf
 
 from .yandex_session import YandexSession
+from .question import (
+    parse_question, question_complete, question_failure, remember_question_result,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -31,6 +34,7 @@ class YandexGlagol:
         self.device = device
         self.loop = asyncio.get_event_loop()
         self.waiters: Dict[str, Future] = {}
+        self.question_results: Dict[str, dict] = {}
 
     def debug(self, text: str):
         _LOGGER.debug(f"{self.device['name']} | {text}")
@@ -169,10 +173,20 @@ class YandexGlagol:
             pass
 
     def _resolve_waiter(self, data: dict):
-        waiter = self.waiters.get(data.get("requestId"))
+        request_id = data.get("requestId")
+        waiter = self.waiters.get(request_id)
         if waiter is None or waiter.done():
             return
-        waiter.set_result(self._response_result(data))
+        if request_id in self.question_results:
+            result = parse_question(data)
+            self.question_results[request_id] = remember_question_result(
+                self.question_results[request_id], result
+            )
+            if not question_complete(result):
+                return
+        else:
+            result = self._response_result(data)
+        waiter.set_result(result)
 
     @staticmethod
     def _response_result(data: dict) -> dict:
@@ -198,12 +212,14 @@ class YandexGlagol:
             _LOGGER.debug(f"Response error: {e}")
         return result
 
-    async def send(self, payload: dict) -> Optional[dict]:
+    async def send(self, payload: dict, *, wait_for_text: bool = False) -> Optional[dict]:
         _LOGGER.debug(f"{self.name} => local | {payload}")
 
         request_id = str(uuid.uuid4())
         waiter = self.loop.create_future()
         self.waiters[request_id] = waiter
+        if wait_for_text:
+            self.question_results[request_id] = {}
 
         try:
             await self.ws.send_json(
@@ -216,20 +232,26 @@ class YandexGlagol:
             )
 
             # limit future wait time
-            result = await asyncio.wait_for(waiter, 5)
+            result = await asyncio.wait_for(waiter, 10 if wait_for_text else 5)
 
             # self.next_ping_ts = time.time() + 0.5
 
             return result
 
         except asyncio.TimeoutError as e:
+            if wait_for_text:
+                observed = self.question_results.get(request_id, {})
+                return question_failure(observed, "text_unavailable" if observed else "timeout")
             return {"error": repr(e)}
 
         except Exception as e:
             _LOGGER.error(f"{self.name} => local | {repr(e)}")
+            if wait_for_text:
+                return question_failure(self.question_results.get(request_id, {}), "transport_error")
             return {"error": repr(e)}
 
         finally:
+            self.question_results.pop(request_id, None)
             if self.waiters.get(request_id) is waiter:
                 self.waiters.pop(request_id)
             if not waiter.done():

@@ -36,6 +36,7 @@ from homeassistant.util import slugify
 from . import stream, utils
 from .const import DATA_CONFIG, DOMAIN
 from .quasar_info import QUASAR_INFO, is_tv
+from .question import response_event
 from .yandex_glagol import YandexGlagol
 from .yandex_music import get_file_info
 from .yandex_quasar import YandexQuasar
@@ -338,38 +339,18 @@ class YandexStationBase(MediaBrowser, RestoreEntity):
         self.hdmi_audio = enabled
 
     async def response(self, card: dict, request_id: str):
-        if not card:
-            self.debug(f"Empty response on request: {request_id}")
-            return
-
-        self.debug(f"{card['text']} | {request_id}")
-
-        if card["type"] == "simple_text":
-            text = card["text"]
-
-        elif card["type"] == "text_with_button":
-            text = card["text"]
-
-            for button in card["buttons"]:
-                assert button["type"] == "action"
-                for directive in button["directives"]:
-                    if directive["name"] == "open_uri":
-                        title = button["title"]
-                        uri = directive["payload"]["uri"]
-                        text += f"\n[{title}]({uri})"
-
+        kind, result = response_event(card)
+        if kind == "response":
+            self.debug(f"{result['text']} | {request_id}")
         else:
-            _LOGGER.error(f"Неизвестный тип ответа: {card['type']}")
-            return
-
+            _LOGGER.warning(
+                "%s | Question response unavailable: %s | request=%s | shape=%s",
+                self.name, result["error"], request_id, result["diagnostics"],
+            )
         self.hass.bus.async_fire(
-            f"{DOMAIN}_response",
-            {
-                "entity_id": self.entity_id,
-                "name": self.name,
-                "text": text,
-                "request_id": request_id,
-            },
+            f"{DOMAIN}_{kind}",
+            {"entity_id": self.entity_id, "name": self.name,
+             "request_id": request_id, **result},
         )
 
     async def _set_led(self, **kwargs):
@@ -989,7 +970,9 @@ class YandexStationBase(MediaBrowser, RestoreEntity):
                 return
 
             elif media_type.startswith("question"):
-                card = await self.glagol.send({"command": "sendText", "text": media_id})
+                card = await self.glagol.send(
+                    {"command": "sendText", "text": media_id}, wait_for_text=True
+                )
                 request_id = media_type.split(":", 1)[1] if ":" in media_type else None
                 await self.response(card, request_id)
                 return
