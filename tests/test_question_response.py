@@ -90,7 +90,7 @@ class ActualStationResponseTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         core = Path(__file__).resolve().parents[1] / "custom_components/yandex_station/core"
         tree = ast.parse((core / "yandex_station.py").read_text())
-        station = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "YandexStation")
+        station = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'YandexStationBase')
         method = next(node for node in station.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "response")
         scope = {"_LOGGER": logging.getLogger("question_response_test"), "DOMAIN": "yandex_station"}
         if (core / "question.py").exists():
