@@ -85,8 +85,8 @@ class GlagolWaiterTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(*self.requests, self.connection, return_exceptions=True)
         self.glagol.waiters.clear()
 
-    async def start_request(self):
-        task = asyncio.create_task(self.glagol.send({"command": "fixture-command"}))
+    async def start_request(self, *, wait_for_text=False):
+        task = asyncio.create_task(self.glagol.send({"command": "fixture-command"}, wait_for_text=wait_for_text))
         self.requests.append(task)
         request = await asyncio.wait_for(self.ws.sent.get(), 1)
         return task, request["id"]
@@ -210,6 +210,49 @@ class GlagolWaiterTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.wait_for(task, 1), {"status": "SUCCESS", **fields}
                 )
                 self.assertNotIn(request_id, self.glagol.waiters)
+
+    async def test_question_ack_and_streaming_wait_for_correlated_final_text(self):
+        task, request_id = await self.start_request(wait_for_text=True)
+        await self.reply(request_id)
+        self.assertFalse(task.done())
+        await self.reply(request_id, {"response": {"is_streaming": True}})
+        self.assertFalse(task.done())
+        await self.reply("another-request", {"response": {"card": {"type": "simple_text", "text": "wrong"}}})
+        self.assertFalse(task.done())
+        await self.reply(request_id, {"response": {"output_speech": {"text": "Actual answer"}}})
+        result = await asyncio.wait_for(task, 1)
+        self.assertEqual(result["text"], "Actual answer")
+        self.assertNotIn(request_id, self.glagol.waiters)
+        self.assertNotIn(request_id, self.glagol.question_results)
+
+    async def test_question_timeout_returns_observed_nontext_shape_once(self):
+        real_wait_for = asyncio.wait_for
+        seen = []
+        async def expire_after_response(waiter, timeout):
+            seen.append(timeout)
+            request = self.ws.sent.get_nowait()
+            self.glagol._resolve_waiter({"requestId": request["id"], "status": "SUCCESS", "vinsResponse": {"response": {"voice_response": {"has_voice_response": True}}}})
+            return await real_wait_for(waiter, 0)
+        with patch("glagol_test_core.yandex_glagol.asyncio.wait_for", expire_after_response):
+            result = await self.glagol.send({"command": "fixture-question"}, wait_for_text=True)
+        self.assertEqual(seen, [10])
+        self.assertEqual(result["error"], "text_unavailable")
+        self.assertEqual(result["diagnostics"]["voice_response_keys"], ["has_voice_response"])
+        self.assertNotIn("text", result)
+        self.assertTrue(self.ws.sent.empty())
+        self.assertEqual(self.glagol.waiters, {})
+        self.assertEqual(self.glagol.question_results, {})
+
+    async def test_cancelled_question_cleans_both_request_tables(self):
+        task, request_id = await self.start_request(wait_for_text=True)
+        await self.reply(request_id, {"response": {"is_streaming": True}})
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertNotIn(request_id, self.glagol.waiters)
+        self.assertNotIn(request_id, self.glagol.question_results)
+        await self.reply(request_id, {"response": {"card": {"text": "late"}}})
+        await self.assert_next_request_works()
 
     async def test_instances_own_separate_waiters(self):
         other = YandexGlagol(self.session, {"name": "Other regression speaker"})
